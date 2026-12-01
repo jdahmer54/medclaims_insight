@@ -1,0 +1,1085 @@
+{
+  "slug": "medclaims_insight",
+  "connector": "databricks",
+  "database": "se_library",
+  "schema": "medclaims_insight",
+  "glossary": {
+    "name": "Medical Claims Cost Trend (demo)",
+    "description": "Synthetic medical claims and eligibility data for a multi-state health plan, in a star schema of three facts (eligibility member months, claim headers, claim lines) and nine dimensions (date, geography, line of business, plan, member, provider, service category, diagnosis, procedure / DRG). It covers five states and five lines of business, about 264,000 member months and 209,000 claims in 2025, with services from January 2024 to September 2026. It answers medical cost trend questions: PMPM, utilization per 1,000, unit cost, medical loss ratio, high-cost claimants and provider price variation, down to the individual claim and claim line. The data lives in Databricks (se_library.medclaims_insight) behind an AtScale SML model; this catalog was backfilled from that model and its README without access to the data."
+  },
+  "terms": [
+    {
+      "name": "PMPM",
+      "abbreviation": "PMPM",
+      "description": "Per member per month: a dollar amount divided by member months for the same slice. Business rules: Compute as SUM(amount) / SUM(member months) at the answer grain. Claims and eligibility are summed separately and then divided. Synonyms: per member per month. Metrics: allowed_pmpm, paid_pmpm, premium_pmpm, member_cost_share_pmpm."
+    },
+    {
+      "name": "Member Months",
+      "abbreviation": "MM",
+      "description": "Count of months members were enrolled; the exposure base for PMPM and per-1,000 rates. Business rules: Repeats across claim-only dimensions (service category, provider, diagnosis, DRG), so rates by those dimensions use the total member months of the slice. Synonyms: exposure, enrollment months. Metrics: member_months."
+    },
+    {
+      "name": "Medical Loss Ratio",
+      "abbreviation": "MLR",
+      "description": "Paid claims of fully insured business divided by earned premium. Business rules: Excludes self-funded (ASO) business, which has no premium; NULL for ASO-only slices. Synonyms: MLR, loss ratio. Metrics: medical_loss_ratio, insured_paid_amount, premium."
+    },
+    {
+      "name": "Admits per 1,000",
+      "abbreviation": "",
+      "description": "Annualized utilization rate: events * 12000 / member months (admissions, ER visits, paid claims, inpatient days per 1,000 members per year). Synonyms: per thousand, utilization rate. Metrics: admits_per_1000, er_visits_per_1000, paid_claims_per_1000, inpatient_days_per_1000."
+    },
+    {
+      "name": "ASO",
+      "abbreviation": "ASO",
+      "description": "Administrative services only: self-funded employer business where the employer bears claims risk and pays admin fees (lob_id 2). Synonyms: self-funded, ASO. Metrics: aso_admin_fees."
+    },
+    {
+      "name": "Line of Business",
+      "abbreviation": "LOB",
+      "description": "Product line: Commercial Fully Insured, Commercial Self-Funded (ASO), ACA Individual, Medicare Advantage, Medicaid Managed Care. Synonyms: LOB."
+    },
+    {
+      "name": "DRG",
+      "abbreviation": "MS-DRG",
+      "description": "Medicare Severity Diagnosis Related Group of an inpatient stay (dim_procedure rows with code_type 'MS-DRG'). Synonyms: MS-DRG, diagnosis related group. Metrics: allowed_per_admission."
+    },
+    {
+      "name": "Acquisition Cohort",
+      "abbreviation": "",
+      "description": "Whether a member came with the 2025 Medicare Advantage acquisition or belongs to the legacy book. Synonyms: acquired members, cohort. Metrics: admits_per_1000."
+    },
+    {
+      "name": "Behavioral Health",
+      "abbreviation": "BH",
+      "description": "Inpatient and outpatient behavioral health service categories. Synonyms: BH, mental health. Metrics: paid_claims_per_1000."
+    },
+    {
+      "name": "Specialty Drug",
+      "abbreviation": "",
+      "description": "Specialty drugs billed on the medical benefit with HCPCS J-codes (e.g. pembrolizumab, ocrelizumab). Synonyms: J-code, medical benefit drug. Metrics: line_allowed_per_unit."
+    },
+    {
+      "name": "Prior Year",
+      "abbreviation": "PY",
+      "description": "The same calendar period one year earlier. Synonyms: last year, YoY. Metrics: allowed_pmpm_prior_year, allowed_pmpm_yoy_change."
+    }
+  ],
+  "tables": [
+    {
+      "name": "dim_date",
+      "description": "Calendar day dimension covering 2024-01-01 to 2026-12-31. It is the conformed date for claims (service date), claim lines (line service date) and eligibility (member month, keyed on the first of the month), and is role-played as the Adjudicated date on claim headers. Grain: one row per calendar day. Gives cost, utilization and eligibility a shared incurred-month time axis so PMPM, per-1,000 and MLR line up, plus year-over-year and year-to-date comparisons. Also called: calendar, date dimension.",
+      "columns": [
+        {
+          "name": "date_key",
+          "description": "Integer YYYYMMDD key of the calendar day (e.g. 20250315); the model parses it with to_date(cast(key as string), 'yyyyMMdd'). Every fact date key joins here.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "full_date",
+          "description": "The calendar date this row describes.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "year",
+          "description": "Calendar year; top level of the Date Hierarchy. The data has claims for 2024, 2025 and January-September 2026. Values: 2024 = Full year; 2025 = Full year (latest complete year); 2026 = Partial: claims through September 2026.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "quarter",
+          "description": "Quarter of the year, 1-4.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "quarter_label",
+          "description": "Calendar quarter label, e.g. '2025-Q3'; key and name of the Quarter level.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "month",
+          "description": "Month number 1-12, for seasonality.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "month_name",
+          "description": "Calendar month name (January-December).",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "year_month",
+          "description": "Calendar month as text (format not documented in the SML, likely 'YYYY-MM'). Not used by the model.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "month_start_key",
+          "description": "YYYYMMDD key of the first day of the month; key of the Month level. fact_member_month.month_key holds the same kind of value.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "iso_week",
+          "description": "ISO week number of the date. Not used by the model.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "day_of_week",
+          "description": "Weekday name of the date (Monday to Sunday); the model's Day of Week attribute.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "is_weekend",
+          "description": "True for Saturday and Sunday. Not used by the model.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "is_complete_month",
+          "description": "True when the calendar month ended on or before the paid-through date, i.e. its claims are mostly complete; open months are under-reported because of claims lag.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        }
+      ]
+    },
+    {
+      "name": "dim_geography",
+      "description": "Health-plan geography: state and market within the state, with the state plan brand and an urban/rural flag. Five states: Illinois, Texas, Oklahoma, New Mexico and Montana. Member geography for eligibility, claim headers and claim lines; also the provider location (Provider State > Provider Market). Grain: one row per market (geo_id). State and market views of cost, utilization and MLR. Also called: market, state, region.",
+      "columns": [
+        {
+          "name": "geo_id",
+          "description": "Surrogate key of the market; facts, dim_member and dim_provider join to it. Key of the Market level.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "state_code",
+          "description": "Two-letter state code; key of the State level. Example values (not complete): IL, TX, OK, NM, MT.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "state_name",
+          "description": "State name; name of the State level. Values: Illinois = Health plan state; Texas = Health plan state; Oklahoma = Health plan state; New Mexico = Health plan state; Montana = Health plan state.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "state_plan",
+          "description": "Brand name of the health plan operating in the state. The stored values are licensed plan brands, so they are not repeated here; use state_name for analysis.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "market_name",
+          "description": "Market within the state, e.g. 'Chicago Metro'; name of the Market level. Example values (not complete): Chicago Metro, Rockford, Peoria.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "urbanicity",
+          "description": "Whether the market is urban or rural; the model's Urbanicity attribute. Values: Urban = Urban market; Rural = Rural market.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        }
+      ]
+    },
+    {
+      "name": "dim_line_of_business",
+      "description": "Lines of business with funding type and market segment. Five LOBs; lob_id 2 is Commercial Self-Funded (ASO), which has no premium and is excluded from the medical loss ratio. Facts reach it through dim_plan.lob_id. Grain: one row per line of business. LOB views of PMPM, utilization and MLR; separates fully insured from self-funded business. Also called: LOB, line of business, product line.",
+      "columns": [
+        {
+          "name": "lob_id",
+          "description": "Surrogate key of the line of business; dim_plan.lob_id joins to it (key of the Line of Business level). lob_id = 2 is Commercial Self-Funded (ASO): the model's insured_paid_amount excludes it.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "lob_code",
+          "description": "Short code of the line of business, used as a compact label. Values: COM_FI = Commercial Fully Insured; COM_ASO = Commercial Self-Funded (ASO); IND = ACA Individual; MA = Medicare Advantage; MCD = Medicaid Managed Care.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "lob_name",
+          "description": "LOB name; name of the Line of Business level. Values: Commercial Fully Insured = Employer groups, insured; Commercial Self-Funded (ASO) = Employer self-funded, administrative services only; ACA Individual = Individual exchange plans; Medicare Advantage = Medicare Part C; Medicaid Managed Care = State Medicaid managed care.",
+          "terms": [
+            "Line of Business"
+          ],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "funding_type",
+          "description": "Fully Insured (the plan bears the risk and earns premium) or Self-Funded (ASO; the employer bears the risk and pays admin fees). Values: Fully Insured = Plan bears risk; premium earned; included in MLR; Self-Funded = ASO; no premium; excluded from MLR.",
+          "terms": [
+            "ASO"
+          ],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "market_segment",
+          "description": "Market segment; top level of the Line of Business hierarchy. Values: Commercial = Employer business; Individual = ACA individual; Government = Medicare Advantage and Medicaid.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        }
+      ]
+    },
+    {
+      "name": "dim_plan",
+      "description": "Benefit plans (products) within a line of business, with product type, ACA metal tier, network type and annual deductible. All three facts join here on plan_id; the plan rolls up to its line of business through lob_id. Grain: one row per benefit plan. Plan-level drill and the path from facts to Line of Business. Also called: plan, product, benefit plan.",
+      "columns": [
+        {
+          "name": "plan_id",
+          "description": "Surrogate key of the plan; facts and dim_member join to it. Key of the Plan level.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "plan_code",
+          "description": "Short plan code. Not used by the model.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "plan_name",
+          "description": "Plan name; name of the Plan level. Stored names include the plan brand, so none are repeated here.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "lob_id",
+          "description": "Line of business of the plan; joins to dim_line_of_business.lob_id (the model's snowflake link Plan -> Line of Business).",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "product_type",
+          "description": "Product type of the benefit plan (HMO, PPO, EPO or HDHP). Values: HMO = Health maintenance organization; PPO = Preferred provider organization; EPO = Exclusive provider organization; HDHP = High-deductible health plan.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "metal_tier",
+          "description": "ACA metal tier; populated for ACA Individual plans only. Example values (not complete): Bronze, Silver, Gold.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "network_type",
+          "description": "Network design of the plan. Example values (not complete): Broad PPO, Narrow HMO, Narrow EPO, MA HMO Network, MA PPO Network.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "annual_deductible",
+          "description": "Annual in-network deductible of the plan, in USD. A plan attribute, not a flow: never sum it; average or display it per plan. Aggregation: avg (non-additive). Unit: USD.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        }
+      ]
+    },
+    {
+      "name": "dim_member",
+      "description": "Health-plan members (synthetic, no real PHI) with demographics, home market, line of business, plan, employer group, coverage dates, prospective risk score and tier, attributed PCP and acquisition cohort. Even though synthetic, member identifiers and demographics are classified as restricted PHI-like data so that catalog masking behaves as it would on real claims. Grain: one row per member. High-cost claimant analysis, demographic and risk mix, and the 2025 Medicare acquisition cohort comparison; drill from a member to their claims. Also called: member, patient, enrollee, beneficiary.",
+      "columns": [
+        {
+          "name": "member_id",
+          "description": "Surrogate key of the member; facts join to it (key of the Member level). COUNT(DISTINCT) on claims = Claimants; on eligibility = Enrolled Members.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "member_number",
+          "description": "Member ID number shown to users (e.g. 'H100000037'); name of the Member level. A direct identifier of the person.",
+          "terms": [],
+          "pii": "direct",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "gender",
+          "description": "Gender of the member as recorded at enrollment (M or F). Values: M = Male; F = Female.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "birth_year",
+          "description": "Year of birth. Not exposed in the model (age_band is).",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "age_band",
+          "description": "Age band as of 2025, e.g. '45-54'. Example values (not complete): 02-17, 18-29, 30-44, 45-54, 55-64.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "relationship",
+          "description": "Relationship to the subscriber. Values: Subscriber = Policy holder; Spouse = Spouse of the subscriber; Dependent = Dependent child.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "geo_id",
+          "description": "Home market of the member; joins to dim_geography.geo_id. Not used by the model (facts carry their own geo_id).",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "lob_id",
+          "description": "Line of business of the member; joins to dim_line_of_business.lob_id. Not used by the model.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "plan_id",
+          "description": "Plan of the member; joins to dim_plan.plan_id. Not used by the model.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "employer_group",
+          "description": "Employer group of commercial members, e.g. 'Employer Group 044'.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "effective_date",
+          "description": "Date coverage started. Not modeled.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "termination_date",
+          "description": "Date coverage ended; NULL while active. Not modeled.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "risk_score",
+          "description": "Prospective risk score of the member (1.0 = average). Never sum it; average over member months (the Average Risk Score metric uses fact_member_month.risk_score). Aggregation: avg (non-additive). Unit: score.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "risk_tier",
+          "description": "Risk tier derived from the risk score. Values: Very Low = Lowest risk; Low = Below average; Moderate = About average; High = Above average; Very High = Highest risk.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "pcp_provider_id",
+          "description": "Attributed primary-care provider; joins to dim_provider.provider_id. Deliberately not modeled (it would conflict with the billing-provider join).",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "acquisition_cohort",
+          "description": "Legacy book of business vs the members who came with the 2025 Medicare Advantage acquisition. Values: Legacy = Members before the 2025 acquisition; 2025 Medicare Acquisition = Medicare Advantage members acquired in 2025.",
+          "terms": [
+            "Acquisition Cohort"
+          ],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        }
+      ]
+    },
+    {
+      "name": "dim_provider",
+      "description": "Billing and rendering providers (fictional) with NPI, type, specialty, owning health system, location and network status. Claim headers join on billing_provider_id, claim lines on rendering_provider_id; location snowflakes to dim_geography through geo_id. Grain: one row per provider. Provider and health-system price variation (cost per admission) and network analysis. Also called: provider, facility, physician group.",
+      "columns": [
+        {
+          "name": "provider_id",
+          "description": "Surrogate key of the provider; key of the Provider level.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "provider_npi",
+          "description": "Synthetic 10-digit National Provider Identifier (prefix 9000, so it cannot collide with a real NPI).",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "confidential"
+        },
+        {
+          "name": "provider_name",
+          "description": "Fictional provider name, e.g. 'Houston OB/GYN Specialists 2'; name of the Provider level.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "provider_type",
+          "description": "Type of facility or provider group, e.g. Acute Care Hospital. Example values (not complete): Acute Care Hospital, Ambulatory Surgery Center, Imaging Center, Infusion Center.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "specialty",
+          "description": "Clinical specialty of the provider, e.g. Radiology. Example values (not complete): Hospital, Radiology, Oncology/Infusion, Physical Therapy.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "health_system",
+          "description": "Owning health system (fictional), or 'Independent'; top level of the Health System hierarchy. Example values (not complete): Lakeshore Health System, Midwest Union Health, Independent, Mesa Verde Health.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "geo_id",
+          "description": "Market where the provider is located; joins to dim_geography.geo_id (the model's Provider Market level).",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "state_code",
+          "description": "State code of the provider; redundant with geo_id. Not used by the model.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "network_status",
+          "description": "Whether the provider is in the plan's network. Values: In-Network = Contracted provider; Out-of-Network = Not contracted.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        }
+      ]
+    },
+    {
+      "name": "dim_service_category",
+      "description": "Medical cost-trend service categories (17 categories in 4 rollups: Inpatient, Outpatient, Professional, Post-Acute) with care setting, claim type and behavioral-health and specialty-drug flags. Claim headers and claim lines join on service_category_id; eligibility does not, so member months repeat across it. Grain: one row per service category. Cost-trend decomposition: which kinds of care drive PMPM and utilization changes. Also called: service category, benefit category, type of service.",
+      "columns": [
+        {
+          "name": "service_category_id",
+          "description": "Surrogate key; key of the Service Category level.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "service_category",
+          "description": "Name of the medical cost-trend service category; name of the Service Category level. Values: Inpatient Medical = Inpatient; Inpatient Surgical = Inpatient; Inpatient Maternity & Newborn = Inpatient; Inpatient Behavioral Health = Inpatient; Outpatient Surgery = Outpatient; Emergency Room = Outpatient; Outpatient Imaging = Outpatient; Lab & Pathology = Outpatient; Outpatient Therapy & Observation = Outpatient; Specialty Drugs (Medical Benefit) = Outpatient; Primary Care = Professional; Specialist Care = Professional; Inpatient & Surgical Professional = Professional; Outpatient Behavioral Health = Professional; Urgent Care & Telehealth = Professional; Skilled Nursing Facility = Post-Acute; Home Health & DME = Post-Acute.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "service_category_rollup",
+          "description": "Rollup of the service category; top level of the Service Category hierarchy. Values: Inpatient = Facility inpatient stays; Outpatient = Facility outpatient services; Professional = Physician and clinician services; Post-Acute = SNF, home health and DME.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "care_setting",
+          "description": "Setting where care was delivered. Example values (not complete): Inpatient Facility, Outpatient Facility, Office, Facility-Based Professional, Home.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "claim_type",
+          "description": "Institutional (facility, UB-04) or Professional (CMS-1500). Values: Institutional = Facility claim; Professional = Professional claim.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "is_behavioral_health",
+          "description": "True for inpatient and outpatient behavioral health categories.",
+          "terms": [
+            "Behavioral Health"
+          ],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "is_specialty_drug",
+          "description": "True for specialty drugs billed on the medical benefit (J-codes).",
+          "terms": [
+            "Specialty Drug"
+          ],
+          "pii": "none",
+          "sensitivity": "internal"
+        }
+      ]
+    },
+    {
+      "name": "dim_diagnosis",
+      "description": "ICD-10-CM diagnosis codes with description, clinical category, chapter letter and a chronic-category flag. Claim headers join on primary_diagnosis_id and claim lines on diagnosis_id. Grain: one row per ICD-10-CM code. Clinical drill of cost and utilization (e.g. ER visits by diagnosis category). Also called: diagnosis, ICD-10, condition.",
+      "columns": [
+        {
+          "name": "diagnosis_id",
+          "description": "Surrogate key; key of the Diagnosis level.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "icd10_code",
+          "description": "ICD-10-CM code, e.g. 'J18.9'.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "diagnosis_description",
+          "description": "Clinical description of the diagnosis or procedure code.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "diagnosis_category",
+          "description": "Clinical grouping of the code; top level of the Diagnosis hierarchy. Example values (not complete): Cardiovascular, Neurological, Substance Use, Eye, Newborn.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "icd10_chapter_letter",
+          "description": "First letter of the ICD-10 code (chapter). Not used by the model.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "is_chronic_category",
+          "description": "True when the diagnosis category is a chronic condition group.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        }
+      ]
+    },
+    {
+      "name": "dim_procedure",
+      "description": "Procedure codes: CPT, HCPCS (including specialty-drug J-codes), UB-04 revenue codes and MS-DRGs, with description and category. Claim lines join on procedure_id; claim headers join their MS-DRG on drg_procedure_id. The model builds its DRG dimension from the MS-DRG rows of this table (query dataset dim_drg). Grain: one row per procedure or DRG code. Line-level procedure drill (e.g. J-code unit cost) and DRG-level inpatient analysis. Also called: procedure, CPT, HCPCS, DRG, revenue code.",
+      "columns": [
+        {
+          "name": "procedure_id",
+          "description": "Surrogate key of the code; key of the Procedure level and (for MS-DRG rows) of the DRG level.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "procedure_code",
+          "description": "The code itself: CPT, HCPCS (e.g. 'J9271'), revenue code (e.g. '0120') or MS-DRG (e.g. '470').",
+          "terms": [
+            "DRG"
+          ],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "code_type",
+          "description": "Coding system of the code; top level of the Procedure hierarchy. Filter code_type = 'MS-DRG' for DRGs. Values: CPT = Current Procedural Terminology; HCPCS = HCPCS Level II, incl. J-code drugs; Revenue Code = UB-04 revenue code; MS-DRG = Medicare Severity DRG (inpatient).",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "procedure_description",
+          "description": "Clinical description of the diagnosis or procedure code.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "procedure_category",
+          "description": "Category within the code type, e.g. 'Specialty Drug', 'Room & Board'; for MS-DRG rows the DRG type (Medical / Surgical / Behavioral / Maternity-Newborn DRG). The model keys it on (code_type, procedure_category). Example values (not complete): Room & Board, Ancillary, Surgical, Therapy, Emergency, Medical DRG.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        }
+      ]
+    },
+    {
+      "name": "fact_member_month",
+      "description": "Eligibility fact: one row for each month a member is enrolled, with the member's market, plan and line of business, risk score, earned premium (fully insured) and ASO admin fee. SUM(member_month_count) is the denominator of every PMPM and per-1,000 rate. Grain: one row per member per enrolled month. Exposure (member months), premium for MLR, and risk mix. Also called: eligibility, enrollment, membership, member months.",
+      "columns": [
+        {
+          "name": "member_month_id",
+          "description": "Surrogate key of the member-month row.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "month_key",
+          "description": "First day of the enrolled month (YYYYMMDD); joins to dim_date.date_key (YYYYMMDD integer) at the Day level.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "member_id",
+          "description": "Enrolled member; joins to dim_member.member_id.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "geo_id",
+          "description": "Member market in that month; joins to dim_geography.geo_id.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "lob_id",
+          "description": "Line of business in that month; joins to dim_line_of_business.lob_id. The model reaches LOB through plan_id instead.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "plan_id",
+          "description": "Plan in that month; joins to dim_plan.plan_id (the model's LOB join).",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "member_month_count",
+          "description": "Member months in the row (normally 1). Additive: SUM = Member Months, the PMPM / per-1,000 denominator. Aggregation: sum (additive). Unit: member months.",
+          "terms": [
+            "Member Months"
+          ],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "risk_score",
+          "description": "Member's prospective risk score for the month (1.0 = average). Average it over member months (Average Risk Score); never sum. Aggregation: avg (non-additive). Unit: score.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "premium_amount",
+          "description": "Earned premium for the month, in USD; 0 for self-funded (ASO) members. Denominator of MLR. Aggregation: sum (additive). Unit: USD.",
+          "terms": [
+            "Medical Loss Ratio"
+          ],
+          "pii": "none",
+          "sensitivity": "confidential"
+        },
+        {
+          "name": "admin_fee_amount",
+          "description": "ASO administrative fee for the month, in USD (self-funded members only). Aggregation: sum (additive). Unit: USD.",
+          "terms": [
+            "ASO"
+          ],
+          "pii": "none",
+          "sensitivity": "confidential"
+        }
+      ]
+    },
+    {
+      "name": "fact_claim_header",
+      "description": "Claim header fact: one row per adjudicated (paid or denied) medical claim through the paid-through date, with member, billing provider, market, plan, service category, diagnosis, DRG, service / received / adjudicated dates, utilization counters and billed, allowed, paid and member cost-share amounts. It is also the source of the model's Claim dimension. Covers services from 2024-01 to 2026-09. Grain: one row per adjudicated claim. Source of cost (allowed, paid), utilization (admissions, ER visits, paid claims) and claim status for PMPM, per-1,000, MLR, unit cost and denial analysis. Also called: claims, medical claims, claim header.",
+      "columns": [
+        {
+          "name": "claim_id",
+          "description": "Surrogate key of the claim; key of the Claim level (the Claim dimension is built from this fact). fact_claim_line.claim_id joins to it.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "claim_number",
+          "description": "Claim number shown to users, e.g. 'C2025000000024'; name of the Claim level. Identifies an individual's claim.",
+          "terms": [],
+          "pii": "direct",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "member_id",
+          "description": "Member who received the service; joins to dim_member.member_id.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "billing_provider_id",
+          "description": "Billing provider; joins to dim_provider.provider_id (the model's Provider join for headers).",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "geo_id",
+          "description": "Member market; joins to dim_geography.geo_id.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "lob_id",
+          "description": "Line of business; joins to dim_line_of_business.lob_id. Used by insured_paid_amount (lob_id <> 2); the model's LOB slicing goes through plan_id.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "plan_id",
+          "description": "Benefit plan; joins to dim_plan.plan_id.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "service_category_id",
+          "description": "Service category of the claim; joins to dim_service_category.service_category_id.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "claim_type",
+          "description": "Institutional or Professional claim (same values as dim_service_category.claim_type). Not used by the model. Values: Institutional = Facility claim; Professional = Professional claim.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "claim_form",
+          "description": "Billing form of the claim: UB-04 (institutional) or CMS-1500 (professional). Values: UB-04 = Institutional form; CMS-1500 = Professional form.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "place_of_service",
+          "description": "CMS place-of-service code and name, e.g. '11 - Office'. Example values (not complete): 11 - Office, 20 - Urgent Care Facility, 22 - On Campus Outpatient Hospital, 81 - Independent Laboratory, 12 - Home.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "service_from_date_key",
+          "description": "First date of service; joins to dim_date.date_key (YYYYMMDD integer). The model's primary (incurred) date for claims.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "service_thru_date_key",
+          "description": "Last date of service; joins to dim_date.date_key (YYYYMMDD integer). Used by payment_lag_days; not role-played.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "incurred_month_key",
+          "description": "First day of the incurred month; joins to dim_date.date_key (YYYYMMDD integer). Equals the month of service_from_date_key, so the model does not use it.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "received_date_key",
+          "description": "Date the claim was received; joins to dim_date.date_key (YYYYMMDD integer). Not modeled.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "adjudicated_date_key",
+          "description": "Date the claim was adjudicated (paid or denied); joins to dim_date.date_key (YYYYMMDD integer). Role-played in the model as the 'Adjudicated' date for payment-lag and completion analysis.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "primary_diagnosis_id",
+          "description": "Primary diagnosis; joins to dim_diagnosis.diagnosis_id.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "drg_procedure_id",
+          "description": "MS-DRG of an inpatient claim; joins to dim_procedure.procedure_id (MS-DRG rows; the model's DRG dimension). NULL for non-inpatient claims.",
+          "terms": [
+            "DRG"
+          ],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "length_of_stay",
+          "description": "Inpatient days of the stay (0 for non-inpatient). Sum only through inpatient_days (paid admissions) and divide by admissions for ALOS. Aggregation: sum (additive). Unit: days.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "admission_count",
+          "description": "1 for a paid inpatient admission, else 0. SUM = Admissions. Aggregation: sum (additive). Unit: admissions.",
+          "terms": [
+            "Admits per 1,000"
+          ],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "er_visit_count",
+          "description": "1 for a paid emergency-room visit, else 0. SUM = ER Visits. Aggregation: sum (additive). Unit: visits.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "claim_status",
+          "description": "Adjudication outcome of the claim. Values: Paid = Claim paid; Denied = Claim denied.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "denial_reason",
+          "description": "Reason the claim was denied; NULL for paid claims. Example values (not complete): Missing/invalid information, Member not eligible on date of service, Non-covered service, Duplicate claim.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "network_status",
+          "description": "Whether the claim was in network. Values: In-Network = Contracted provider; Out-of-Network = Not contracted.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "line_count",
+          "description": "Number of service lines on the claim. Not used by the model (Claim Line Count counts fact_claim_line rows). Aggregation: sum (additive). Unit: lines.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "billed_amount",
+          "description": "Provider billed charges, in USD. Aggregation: sum (additive). Unit: USD.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "allowed_amount",
+          "description": "Contracted allowed amount, in USD (incurred basis); numerator of Allowed PMPM. Aggregation: sum (additive). Unit: USD.",
+          "terms": [
+            "PMPM"
+          ],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "paid_amount",
+          "description": "Plan paid amount (allowed minus member cost share), in USD; 0 for denied claims. Aggregation: sum (additive). Unit: USD.",
+          "terms": [
+            "PMPM",
+            "Medical Loss Ratio"
+          ],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "member_cost_share",
+          "description": "Deductible + copay + coinsurance paid by the member, in USD. Aggregation: sum (additive). Unit: USD.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        }
+      ]
+    },
+    {
+      "name": "fact_claim_line",
+      "description": "Claim line fact: one row per service line of a claim, with the rendering provider, line service date, service category, diagnosis, procedure code, units and line-level billed, allowed, deductible, copay, coinsurance and paid amounts. The model reads it through a query dataset that adds the header's geo_id, plan_id and drg_procedure_id, so line measures slice by state, LOB and DRG. Grain: one row per claim service line. Procedure-level cost and unit cost (e.g. specialty-drug J-codes), and member cost-share detail. Also called: claim lines, service lines, line items.",
+      "columns": [
+        {
+          "name": "claim_line_id",
+          "description": "Surrogate key of the line; key of the Claim Line level. COUNT = Claim Line Count.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "claim_id",
+          "description": "Claim the line belongs to; joins to fact_claim_header.claim_id. Line rows have no geo, plan or DRG key: take those from the header.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "line_number",
+          "description": "Position of the line within its claim (the degenerate Claim Line dimension).",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "member_id",
+          "description": "Member; joins to dim_member.member_id.",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "rendering_provider_id",
+          "description": "Provider who rendered the service; joins to dim_provider.provider_id (the model's Provider join for lines).",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "service_date_key",
+          "description": "Date of service of the line; joins to dim_date.date_key (YYYYMMDD integer).",
+          "terms": [],
+          "pii": "indirect",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "service_category_id",
+          "description": "Service category of the line; joins to dim_service_category.service_category_id.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        },
+        {
+          "name": "diagnosis_id",
+          "description": "Diagnosis on the line; joins to dim_diagnosis.diagnosis_id.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "procedure_id",
+          "description": "Procedure, drug or revenue code billed; joins to dim_procedure.procedure_id.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "units",
+          "description": "Units billed on the line (e.g. days, drug units); SUM = Service Units, denominator of Line Allowed per Unit. Aggregation: sum (additive). Unit: units.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "billed_amount",
+          "description": "Billed charges on the line, in USD. Aggregation: sum (additive). Unit: USD.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "allowed_amount",
+          "description": "Allowed amount on the line, in USD. Do not add to header allowed_amount: lines detail the same dollars. Aggregation: sum (additive). Unit: USD.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "deductible_amount",
+          "description": "Member deductible on the line, in USD. Aggregation: sum (additive). Unit: USD.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "copay_amount",
+          "description": "Member copay on the line, in USD. Aggregation: sum (additive). Unit: USD.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "coinsurance_amount",
+          "description": "Member coinsurance on the line, in USD. Aggregation: sum (additive). Unit: USD.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "paid_amount",
+          "description": "Plan paid amount on the line, in USD. Aggregation: sum (additive). Unit: USD.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "restricted"
+        },
+        {
+          "name": "line_status",
+          "description": "Adjudication outcome of the line. Values: Paid = Line paid; Denied = Line denied.",
+          "terms": [],
+          "pii": "none",
+          "sensitivity": "internal"
+        }
+      ]
+    }
+  ]
+}

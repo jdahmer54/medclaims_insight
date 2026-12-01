@@ -1,0 +1,2814 @@
+# dbt sources for medclaims_insight, rendered from metadata/catalog.yaml.
+# Copy into a dbt project's models/ directory. Requires dbt >= 1.8 (data_tests).
+# Metrics, glossary and NLQs are not dbt source properties: see catalog.yaml / OSI.
+version: 2
+sources:
+- name: medclaims_insight
+  description: 'Synthetic medical claims and eligibility data for a multi-state health plan, in a star
+    schema of three facts (eligibility member months, claim headers, claim lines) and nine dimensions
+    (date, geography, line of business, plan, member, provider, service category, diagnosis, procedure
+    / DRG). It covers five states and five lines of business, about 264,000 member months and 209,000
+    claims in 2025, with services from January 2024 to September 2026. It answers medical cost trend questions:
+    PMPM, utilization per 1,000, unit cost, medical loss ratio, high-cost claimants and provider price
+    variation, down to the individual claim and claim line. The data lives in Databricks (se_library.medclaims_insight)
+    behind an AtScale SML model; this catalog was backfilled from that model and its README without access
+    to the data.'
+  database: se_library
+  schema: medclaims_insight
+  meta:
+    title: Medical Claims Cost Trend
+    domain: Health Insurance
+    warehouse: databricks
+    currency: USD
+    window:
+      start: '2024-01-01'
+      end: '2026-09-30'
+      grain: day
+      current_period: '2026-09-30'
+    synthetic: true
+    agent_context:
+      current_period: '2026-09-30'
+      default_time_column: fact_claim_header.service_from_date_key
+      instructions:
+      - Resolve 'this year' against 2026 (January-September, partial) and 'last year' / 'the latest full
+        year' against 2025, not today's date. Year-over-year trend = 2025 vs 2024 unless asked otherwise.
+      - 'Treat August and especially September 2026 as incomplete (claims lag): September 2026 has about
+        40% of a normal month''s claims. Do not trust dim_date.is_complete_month for those months.'
+      - Date keys are YYYYMMDD integers; claims are on the incurred basis (service_from_date_key), eligibility
+        on month_key (first of the month).
+      - Compute PMPM as SUM(amount) / SUM(member_month_count) and per-1,000 rates as SUM(events) * 12000
+        / SUM(member_month_count). Aggregate claims and eligibility separately to the answer grain, then
+        divide.
+      - For PMPM by a claim-only dimension (service category, provider, diagnosis, DRG, procedure), divide
+        by the total member months of the rest of the slice, as the model does.
+      - Compute MLR as SUM(paid_amount where lob_id <> 2) / SUM(premium_amount); it is undefined (NULL)
+        for self-funded ASO.
+      - Reach line of business through plan_id -> dim_plan.lob_id, as the model does.
+      - DRGs are dim_procedure rows with code_type = 'MS-DRG', joined from fact_claim_header.drg_procedure_id.
+      - Never add claim-line amounts to claim-header amounts; lines detail the same dollars.
+      - Member identifiers, demographics and claim-level detail are restricted PHI-like data (synthetic).
+        Return member-level rows only when the user is authorized, and prefer aggregates.
+      - Use state_name, lob_name and generic descriptions in answers; the state_plan and plan_name values
+        carry licensed plan brand names.
+      pitfalls:
+      - Joining claims to member months row by row and summing double counts both sides. Aggregate each
+        fact to the answer grain first, then join and divide.
+      - Averaging monthly or member-level PMPMs gives a different number from the governed ratio. Sum
+        dollars and member months over the whole slice, then divide.
+      - Including ASO premium (0) and ASO claims in MLR lowers premium without lowering claims and inflates
+        MLR. Exclude lob_id 2 from the numerator; ASO has no premium.
+      - dim_date.is_complete_month marks September 2026 complete although its claims are badly under-reported.
+        Exclude or flag Aug-Sep 2026 in trend answers.
+      - Service Units mean different things for different codes (days, mg, IU). Compare Line Allowed per
+        Unit only within one procedure code.
+      - Prior-year calcs in the model need a Date Hierarchy level in the query. Without one they resolve
+        against all time and return wrong values.
+    metadata_source: metadata/catalog.yaml
+  tables:
+  - name: dim_date
+    description: Calendar day dimension covering 2024-01-01 to 2026-12-31. It is the conformed date for
+      claims (service date), claim lines (line service date) and eligibility (member month, keyed on the
+      first of the month), and is role-played as the Adjudicated date on claim headers.
+    meta:
+      label: Date
+      role: dimension
+      scd_type: 0
+      grain: one row per calendar day
+      business_purpose: Gives cost, utilization and eligibility a shared incurred-month time axis so PMPM,
+        per-1,000 and MLR line up, plus year-over-year and year-to-date comparisons.
+      synonyms:
+      - calendar
+      - date dimension
+      natural_key:
+      - date_key
+      time_column: full_date
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.dim_date (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      tags:
+      - dimension
+      derived_columns:
+      - name: prior_year
+        expression: dim_date.year - 1
+        description: Year minus one; the model's parallel-period key for prior-year calcs at Quarter and
+          Month.
+      - name: year_name
+        expression: CAST(dim_date.year AS STRING)
+        description: Year as text, e.g. '2025'; display name of the Year level (filter the model's Year
+          attribute with this text).
+      - name: month_label
+        expression: CONCAT(SUBSTR(dim_date.month_name, 1, 3), ' ', CAST(dim_date.year AS STRING))
+        description: Month display label, e.g. 'Mar 2025'; name of the Month level.
+      - name: day_label
+        expression: CAST(dim_date.full_date AS STRING)
+        description: Date as text; name of the Day level.
+      - name: month_completeness
+        expression: CASE WHEN dim_date.is_complete_month THEN 'Complete month' ELSE 'Open month' END
+        description: 'Readable completeness flag: ''Complete month'' or ''Open month''.'
+    columns:
+    - name: date_key
+      description: Integer YYYYMMDD key of the calendar day (e.g. 20250315); the model parses it with
+        to_date(cast(key as string), 'yyyyMMdd'). Every fact date key joins here.
+      data_type: BIGINT
+      meta:
+        label: Date Key
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Calendar
+          level: Day
+      data_tests:
+      - not_null
+      - unique
+    - name: full_date
+      description: The calendar date this row describes.
+      data_type: DATE
+      meta:
+        label: Date
+        logical_type: date
+        semantic_role: time
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: year
+      description: Calendar year; top level of the Date Hierarchy. The data has claims for 2024, 2025
+        and January-September 2026.
+      data_type: BIGINT
+      meta:
+        label: Year
+        logical_type: integer
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: 2024
+          meaning: Full year
+        - value: 2025
+          meaning: Full year (latest complete year)
+        - value: 2026
+          meaning: 'Partial: claims through September 2026'
+        hierarchy:
+          name: Calendar
+          level: Year
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - 2024
+          - 2025
+          - 2026
+          quote: false
+    - name: quarter
+      description: Quarter of the year, 1-4.
+      data_type: BIGINT
+      meta:
+        label: Quarter Number
+        logical_type: integer
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: quarter_label
+      description: Calendar quarter label, e.g. '2025-Q3'; key and name of the Quarter level.
+      data_type: STRING
+      meta:
+        label: Quarter
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Calendar
+          level: Quarter
+      data_tests:
+      - not_null
+    - name: month
+      description: Month number 1-12, for seasonality.
+      data_type: BIGINT
+      meta:
+        label: Month of Year
+        logical_type: integer
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: month_name
+      description: Calendar month name (January-December).
+      data_type: STRING
+      meta:
+        label: Month Name
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: year_month
+      description: Calendar month as text (format not documented in the SML, likely 'YYYY-MM'). Not used
+        by the model.
+      data_type: STRING
+      meta:
+        label: Year-Month
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: month_start_key
+      description: YYYYMMDD key of the first day of the month; key of the Month level. fact_member_month.month_key
+        holds the same kind of value.
+      data_type: BIGINT
+      meta:
+        label: Month Start Key
+        logical_type: integer
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Calendar
+          level: Month
+      data_tests:
+      - not_null
+    - name: iso_week
+      description: ISO week number of the date. Not used by the model.
+      data_type: BIGINT
+      meta:
+        label: ISO Week
+        logical_type: integer
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: day_of_week
+      description: Weekday name of the date (Monday to Sunday); the model's Day of Week attribute.
+      data_type: STRING
+      meta:
+        label: Day of Week
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: is_weekend
+      description: True for Saturday and Sunday. Not used by the model.
+      data_type: BOOLEAN
+      meta:
+        label: Is Weekend
+        logical_type: boolean
+        semantic_role: flag
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: is_complete_month
+      description: True when the calendar month ended on or before the paid-through date, i.e. its claims
+        are mostly complete; open months are under-reported because of claims lag.
+      data_type: BOOLEAN
+      meta:
+        label: Is Complete Month
+        logical_type: boolean
+        semantic_role: flag
+        classification:
+          pii: none
+          sensitivity: internal
+        caveats:
+        - On demo2 (2026-11-26) every month through September 2026 shows 'Complete month', although September
+          2026 has 7,288 claims against about 17,500 in other months and the README says August-September
+          2026 are incomplete. Treat Aug-Sep 2026 as incomplete.
+      data_tests:
+      - not_null
+  - name: dim_geography
+    description: 'Health-plan geography: state and market within the state, with the state plan brand
+      and an urban/rural flag. Five states: Illinois, Texas, Oklahoma, New Mexico and Montana. Member
+      geography for eligibility, claim headers and claim lines; also the provider location (Provider State
+      > Provider Market).'
+    meta:
+      label: Geography
+      role: dimension
+      scd_type: 1
+      grain: one row per market (geo_id)
+      business_purpose: State and market views of cost, utilization and MLR.
+      synonyms:
+      - market
+      - state
+      - region
+      natural_key:
+      - geo_id
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.dim_geography (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      tags:
+      - dimension
+    columns:
+    - name: geo_id
+      description: Surrogate key of the market; facts, dim_member and dim_provider join to it. Key of
+        the Market level.
+      data_type: BIGINT
+      meta:
+        label: Geo ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Geography
+          level: Market
+      data_tests:
+      - not_null
+      - unique
+    - name: state_code
+      description: Two-letter state code; key of the State level.
+      data_type: STRING
+      meta:
+        label: State Code
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Geography
+          level: State
+        example_values:
+        - IL
+        - TX
+        - OK
+        - NM
+        - MT
+      data_tests:
+      - not_null
+    - name: state_name
+      description: State name; name of the State level.
+      data_type: STRING
+      meta:
+        label: State
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: Illinois
+          meaning: Health plan state
+        - value: Texas
+          meaning: Health plan state
+        - value: Oklahoma
+          meaning: Health plan state
+        - value: New Mexico
+          meaning: Health plan state
+        - value: Montana
+          meaning: Health plan state
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Illinois
+          - Texas
+          - Oklahoma
+          - New Mexico
+          - Montana
+    - name: state_plan
+      description: Brand name of the health plan operating in the state. The stored values are licensed
+        plan brands, so they are not repeated here; use state_name for analysis.
+      data_type: STRING
+      meta:
+        label: State Plan
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        caveats:
+        - Stored values are real plan brand names; keep them out of customer-facing material.
+      data_tests:
+      - not_null
+    - name: market_name
+      description: Market within the state, e.g. 'Chicago Metro'; name of the Market level.
+      data_type: STRING
+      meta:
+        label: Market
+        logical_type: name
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        example_values:
+        - Chicago Metro
+        - Rockford
+        - Peoria
+      data_tests:
+      - not_null
+    - name: urbanicity
+      description: Whether the market is urban or rural; the model's Urbanicity attribute.
+      data_type: STRING
+      meta:
+        label: Urbanicity
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: Urban
+          meaning: Urban market
+        - value: Rural
+          meaning: Rural market
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Urban
+          - Rural
+  - name: dim_line_of_business
+    description: Lines of business with funding type and market segment. Five LOBs; lob_id 2 is Commercial
+      Self-Funded (ASO), which has no premium and is excluded from the medical loss ratio. Facts reach
+      it through dim_plan.lob_id.
+    meta:
+      label: Line of Business
+      role: dimension
+      scd_type: 1
+      grain: one row per line of business
+      business_purpose: LOB views of PMPM, utilization and MLR; separates fully insured from self-funded
+        business.
+      synonyms:
+      - LOB
+      - line of business
+      - product line
+      natural_key:
+      - lob_id
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.dim_line_of_business (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      tags:
+      - dimension
+    columns:
+    - name: lob_id
+      description: 'Surrogate key of the line of business; dim_plan.lob_id joins to it (key of the Line
+        of Business level). lob_id = 2 is Commercial Self-Funded (ASO): the model''s insured_paid_amount
+        excludes it.'
+      data_type: BIGINT
+      meta:
+        label: LOB ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Line of Business
+          level: Line of Business
+      data_tests:
+      - not_null
+      - unique
+    - name: lob_code
+      description: Short code of the line of business, used as a compact label.
+      data_type: STRING
+      meta:
+        label: LOB Code
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: COM_FI
+          meaning: Commercial Fully Insured
+        - value: COM_ASO
+          meaning: Commercial Self-Funded (ASO)
+        - value: IND
+          meaning: ACA Individual
+        - value: MA
+          meaning: Medicare Advantage
+        - value: MCD
+          meaning: Medicaid Managed Care
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - COM_FI
+          - COM_ASO
+          - IND
+          - MA
+          - MCD
+    - name: lob_name
+      description: LOB name; name of the Line of Business level.
+      data_type: STRING
+      meta:
+        label: Line of Business
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        glossary_terms:
+        - Line of Business
+        allowed_values:
+        - value: Commercial Fully Insured
+          meaning: Employer groups, insured
+        - value: Commercial Self-Funded (ASO)
+          meaning: Employer self-funded, administrative services only
+        - value: ACA Individual
+          meaning: Individual exchange plans
+        - value: Medicare Advantage
+          meaning: Medicare Part C
+        - value: Medicaid Managed Care
+          meaning: State Medicaid managed care
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Commercial Fully Insured
+          - Commercial Self-Funded (ASO)
+          - ACA Individual
+          - Medicare Advantage
+          - Medicaid Managed Care
+    - name: funding_type
+      description: Fully Insured (the plan bears the risk and earns premium) or Self-Funded (ASO; the
+        employer bears the risk and pays admin fees).
+      data_type: STRING
+      meta:
+        label: Funding Type
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        glossary_terms:
+        - ASO
+        allowed_values:
+        - value: Fully Insured
+          meaning: Plan bears risk; premium earned; included in MLR
+        - value: Self-Funded
+          meaning: ASO; no premium; excluded from MLR
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Fully Insured
+          - Self-Funded
+    - name: market_segment
+      description: Market segment; top level of the Line of Business hierarchy.
+      data_type: STRING
+      meta:
+        label: Market Segment
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: Commercial
+          meaning: Employer business
+        - value: Individual
+          meaning: ACA individual
+        - value: Government
+          meaning: Medicare Advantage and Medicaid
+        hierarchy:
+          name: Line of Business
+          level: Market Segment
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Commercial
+          - Individual
+          - Government
+  - name: dim_plan
+    description: Benefit plans (products) within a line of business, with product type, ACA metal tier,
+      network type and annual deductible. All three facts join here on plan_id; the plan rolls up to its
+      line of business through lob_id.
+    meta:
+      label: Benefit Plan
+      role: dimension
+      scd_type: 1
+      grain: one row per benefit plan
+      business_purpose: Plan-level drill and the path from facts to Line of Business.
+      synonyms:
+      - plan
+      - product
+      - benefit plan
+      natural_key:
+      - plan_id
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.dim_plan (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      tags:
+      - dimension
+    columns:
+    - name: plan_id
+      description: Surrogate key of the plan; facts and dim_member join to it. Key of the Plan level.
+      data_type: BIGINT
+      meta:
+        label: Plan ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Line of Business
+          level: Plan
+      data_tests:
+      - not_null
+      - unique
+    - name: plan_code
+      description: Short plan code. Not used by the model.
+      data_type: STRING
+      meta:
+        label: Plan Code
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: plan_name
+      description: Plan name; name of the Plan level. Stored names include the plan brand, so none are
+        repeated here.
+      data_type: STRING
+      meta:
+        label: Plan
+        logical_type: name
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: lob_id
+      description: Line of business of the plan; joins to dim_line_of_business.lob_id (the model's snowflake
+        link Plan -> Line of Business).
+      data_type: BIGINT
+      meta:
+        label: LOB ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_line_of_business')
+          field: lob_id
+    - name: product_type
+      description: Product type of the benefit plan (HMO, PPO, EPO or HDHP).
+      data_type: STRING
+      meta:
+        label: Product Type
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: HMO
+          meaning: Health maintenance organization
+        - value: PPO
+          meaning: Preferred provider organization
+        - value: EPO
+          meaning: Exclusive provider organization
+        - value: HDHP
+          meaning: High-deductible health plan
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - HMO
+          - PPO
+          - EPO
+          - HDHP
+    - name: metal_tier
+      description: ACA metal tier; populated for ACA Individual plans only.
+      data_type: STRING
+      meta:
+        label: Metal Tier
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        null_meaning: Not an ACA Individual plan.
+        example_values:
+        - Bronze
+        - Silver
+        - Gold
+        values_complete: false
+    - name: network_type
+      description: Network design of the plan.
+      data_type: STRING
+      meta:
+        label: Network Type
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        example_values:
+        - Broad PPO
+        - Narrow HMO
+        - Narrow EPO
+        - MA HMO Network
+        - MA PPO Network
+        values_complete: false
+      data_tests:
+      - not_null
+    - name: annual_deductible
+      description: 'Annual in-network deductible of the plan, in USD. A plan attribute, not a flow: never
+        sum it; average or display it per plan.'
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Annual Deductible
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: avg
+        additivity: non_additive
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+  - name: dim_member
+    description: Health-plan members (synthetic, no real PHI) with demographics, home market, line of
+      business, plan, employer group, coverage dates, prospective risk score and tier, attributed PCP
+      and acquisition cohort. Even though synthetic, member identifiers and demographics are classified
+      as restricted PHI-like data so that catalog masking behaves as it would on real claims.
+    meta:
+      label: Member
+      role: dimension
+      scd_type: 1
+      grain: one row per member
+      business_purpose: High-cost claimant analysis, demographic and risk mix, and the 2025 Medicare acquisition
+        cohort comparison; drill from a member to their claims.
+      synonyms:
+      - member
+      - patient
+      - enrollee
+      - beneficiary
+      natural_key:
+      - member_id
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.dim_member (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      tags:
+      - dimension
+      - phi-like
+    columns:
+    - name: member_id
+      description: Surrogate key of the member; facts join to it (key of the Member level). COUNT(DISTINCT)
+        on claims = Claimants; on eligibility = Enrolled Members.
+      data_type: BIGINT
+      meta:
+        label: Member ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+        hierarchy:
+          name: Member
+          level: Member
+      data_tests:
+      - not_null
+      - unique
+    - name: member_number
+      description: Member ID number shown to users (e.g. 'H100000037'); name of the Member level. A direct
+        identifier of the person.
+      data_type: STRING
+      meta:
+        label: Member Number
+        logical_type: identifier
+        semantic_role: attribute
+        classification:
+          pii: direct
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: gender
+      description: Gender of the member as recorded at enrollment (M or F).
+      data_type: STRING
+      meta:
+        label: Gender
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: indirect
+          sensitivity: restricted
+        allowed_values:
+        - value: M
+          meaning: Male
+        - value: F
+          meaning: Female
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - M
+          - F
+    - name: birth_year
+      description: Year of birth. Not exposed in the model (age_band is).
+      data_type: BIGINT
+      meta:
+        label: Birth Year
+        logical_type: integer
+        semantic_role: attribute
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: age_band
+      description: Age band as of 2025, e.g. '45-54'.
+      data_type: STRING
+      meta:
+        label: Age Band
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: indirect
+          sensitivity: restricted
+        example_values:
+        - 02-17
+        - 18-29
+        - 30-44
+        - 45-54
+        - 55-64
+        values_complete: false
+      data_tests:
+      - not_null
+    - name: relationship
+      description: Relationship to the subscriber.
+      data_type: STRING
+      meta:
+        label: Relationship
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: indirect
+          sensitivity: restricted
+        allowed_values:
+        - value: Subscriber
+          meaning: Policy holder
+        - value: Spouse
+          meaning: Spouse of the subscriber
+        - value: Dependent
+          meaning: Dependent child
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Subscriber
+          - Spouse
+          - Dependent
+    - name: geo_id
+      description: Home market of the member; joins to dim_geography.geo_id. Not used by the model (facts
+        carry their own geo_id).
+      data_type: BIGINT
+      meta:
+        label: Home Geo ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_geography')
+          field: geo_id
+    - name: lob_id
+      description: Line of business of the member; joins to dim_line_of_business.lob_id. Not used by the
+        model.
+      data_type: BIGINT
+      meta:
+        label: LOB ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_line_of_business')
+          field: lob_id
+    - name: plan_id
+      description: Plan of the member; joins to dim_plan.plan_id. Not used by the model.
+      data_type: BIGINT
+      meta:
+        label: Plan ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_plan')
+          field: plan_id
+    - name: employer_group
+      description: Employer group of commercial members, e.g. 'Employer Group 044'.
+      data_type: STRING
+      meta:
+        label: Employer Group
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: indirect
+          sensitivity: restricted
+        null_meaning: Not a commercial member.
+    - name: effective_date
+      description: Date coverage started. Not modeled.
+      data_type: DATE
+      meta:
+        label: Coverage Effective Date
+        logical_type: date
+        semantic_role: attribute
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: termination_date
+      description: Date coverage ended; NULL while active. Not modeled.
+      data_type: DATE
+      meta:
+        label: Coverage Termination Date
+        logical_type: date
+        semantic_role: attribute
+        classification:
+          pii: indirect
+          sensitivity: restricted
+        null_meaning: Coverage is still active.
+    - name: risk_score
+      description: Prospective risk score of the member (1.0 = average). Never sum it; average over member
+        months (the Average Risk Score metric uses fact_member_month.risk_score).
+      data_type: DOUBLE
+      meta:
+        label: Risk Score
+        logical_type: ratio
+        semantic_role: measure
+        unit: score
+        format: '0.000'
+        aggregation: avg
+        additivity: non_additive
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: risk_tier
+      description: Risk tier derived from the risk score.
+      data_type: STRING
+      meta:
+        label: Risk Tier
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: indirect
+          sensitivity: restricted
+        allowed_values:
+        - value: Very Low
+          meaning: Lowest risk
+        - value: Low
+          meaning: Below average
+        - value: Moderate
+          meaning: About average
+        - value: High
+          meaning: Above average
+        - value: Very High
+          meaning: Highest risk
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Very Low
+          - Low
+          - Moderate
+          - High
+          - Very High
+    - name: pcp_provider_id
+      description: Attributed primary-care provider; joins to dim_provider.provider_id. Deliberately not
+        modeled (it would conflict with the billing-provider join).
+      data_type: BIGINT
+      meta:
+        label: Attributed PCP ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - relationships:
+          to: source('medclaims_insight', 'dim_provider')
+          field: provider_id
+    - name: acquisition_cohort
+      description: Legacy book of business vs the members who came with the 2025 Medicare Advantage acquisition.
+      data_type: STRING
+      meta:
+        label: Acquisition Cohort
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: indirect
+          sensitivity: restricted
+        glossary_terms:
+        - Acquisition Cohort
+        allowed_values:
+        - value: Legacy
+          meaning: Members before the 2025 acquisition
+        - value: 2025 Medicare Acquisition
+          meaning: Medicare Advantage members acquired in 2025
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Legacy
+          - 2025 Medicare Acquisition
+  - name: dim_provider
+    description: Billing and rendering providers (fictional) with NPI, type, specialty, owning health
+      system, location and network status. Claim headers join on billing_provider_id, claim lines on rendering_provider_id;
+      location snowflakes to dim_geography through geo_id.
+    meta:
+      label: Provider
+      role: dimension
+      scd_type: 1
+      grain: one row per provider
+      business_purpose: Provider and health-system price variation (cost per admission) and network analysis.
+      synonyms:
+      - provider
+      - facility
+      - physician group
+      natural_key:
+      - provider_id
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.dim_provider (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      tags:
+      - dimension
+    columns:
+    - name: provider_id
+      description: Surrogate key of the provider; key of the Provider level.
+      data_type: BIGINT
+      meta:
+        label: Provider ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Provider Location
+          level: Provider
+      data_tests:
+      - not_null
+      - unique
+    - name: provider_npi
+      description: Synthetic 10-digit National Provider Identifier (prefix 9000, so it cannot collide
+        with a real NPI).
+      data_type: STRING
+      meta:
+        label: Provider NPI
+        logical_type: identifier
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: confidential
+      data_tests:
+      - not_null
+    - name: provider_name
+      description: Fictional provider name, e.g. 'Houston OB/GYN Specialists 2'; name of the Provider
+        level.
+      data_type: STRING
+      meta:
+        label: Provider
+        logical_type: name
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: provider_type
+      description: Type of facility or provider group, e.g. Acute Care Hospital.
+      data_type: STRING
+      meta:
+        label: Provider Type
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        example_values:
+        - Acute Care Hospital
+        - Ambulatory Surgery Center
+        - Imaging Center
+        - Infusion Center
+        values_complete: false
+      data_tests:
+      - not_null
+    - name: specialty
+      description: Clinical specialty of the provider, e.g. Radiology.
+      data_type: STRING
+      meta:
+        label: Specialty
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        example_values:
+        - Hospital
+        - Radiology
+        - Oncology/Infusion
+        - Physical Therapy
+        values_complete: false
+      data_tests:
+      - not_null
+    - name: health_system
+      description: Owning health system (fictional), or 'Independent'; top level of the Health System
+        hierarchy.
+      data_type: STRING
+      meta:
+        label: Health System
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Health System
+          level: Health System
+        example_values:
+        - Lakeshore Health System
+        - Midwest Union Health
+        - Independent
+        - Mesa Verde Health
+        values_complete: false
+      data_tests:
+      - not_null
+    - name: geo_id
+      description: Market where the provider is located; joins to dim_geography.geo_id (the model's Provider
+        Market level).
+      data_type: BIGINT
+      meta:
+        label: Provider Geo ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_geography')
+          field: geo_id
+    - name: state_code
+      description: State code of the provider; redundant with geo_id. Not used by the model.
+      data_type: STRING
+      meta:
+        label: Provider State Code
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: network_status
+      description: Whether the provider is in the plan's network.
+      data_type: STRING
+      meta:
+        label: Network Status
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: In-Network
+          meaning: Contracted provider
+        - value: Out-of-Network
+          meaning: Not contracted
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - In-Network
+          - Out-of-Network
+  - name: dim_service_category
+    description: 'Medical cost-trend service categories (17 categories in 4 rollups: Inpatient, Outpatient,
+      Professional, Post-Acute) with care setting, claim type and behavioral-health and specialty-drug
+      flags. Claim headers and claim lines join on service_category_id; eligibility does not, so member
+      months repeat across it.'
+    meta:
+      label: Service Category
+      role: dimension
+      scd_type: 1
+      grain: one row per service category
+      business_purpose: 'Cost-trend decomposition: which kinds of care drive PMPM and utilization changes.'
+      synonyms:
+      - service category
+      - benefit category
+      - type of service
+      natural_key:
+      - service_category_id
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.dim_service_category (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      tags:
+      - dimension
+      derived_columns:
+      - name: behavioral_health_flag
+        expression: CASE WHEN dim_service_category.is_behavioral_health THEN 'Behavioral Health' ELSE
+          'Non-Behavioral Health' END
+        description: 'Readable behavioral health flag: ''Behavioral Health'' or ''Non-Behavioral Health''.'
+      - name: specialty_drug_flag
+        expression: CASE WHEN dim_service_category.is_specialty_drug THEN 'Specialty Drug' ELSE 'Non-Specialty
+          Drug' END
+        description: Readable specialty-drug flag.
+    columns:
+    - name: service_category_id
+      description: Surrogate key; key of the Service Category level.
+      data_type: BIGINT
+      meta:
+        label: Service Category ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Service Category
+          level: Service Category
+      data_tests:
+      - not_null
+      - unique
+    - name: service_category
+      description: Name of the medical cost-trend service category; name of the Service Category level.
+      data_type: STRING
+      meta:
+        label: Service Category
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: Inpatient Medical
+          meaning: Inpatient
+        - value: Inpatient Surgical
+          meaning: Inpatient
+        - value: Inpatient Maternity & Newborn
+          meaning: Inpatient
+        - value: Inpatient Behavioral Health
+          meaning: Inpatient
+        - value: Outpatient Surgery
+          meaning: Outpatient
+        - value: Emergency Room
+          meaning: Outpatient
+        - value: Outpatient Imaging
+          meaning: Outpatient
+        - value: Lab & Pathology
+          meaning: Outpatient
+        - value: Outpatient Therapy & Observation
+          meaning: Outpatient
+        - value: Specialty Drugs (Medical Benefit)
+          meaning: Outpatient
+        - value: Primary Care
+          meaning: Professional
+        - value: Specialist Care
+          meaning: Professional
+        - value: Inpatient & Surgical Professional
+          meaning: Professional
+        - value: Outpatient Behavioral Health
+          meaning: Professional
+        - value: Urgent Care & Telehealth
+          meaning: Professional
+        - value: Skilled Nursing Facility
+          meaning: Post-Acute
+        - value: Home Health & DME
+          meaning: Post-Acute
+        caveats:
+        - The value list is the 17 categories with 2025 claims on demo2; meanings give the rollup.
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Inpatient Medical
+          - Inpatient Surgical
+          - Inpatient Maternity & Newborn
+          - Inpatient Behavioral Health
+          - Outpatient Surgery
+          - Emergency Room
+          - Outpatient Imaging
+          - Lab & Pathology
+          - Outpatient Therapy & Observation
+          - Specialty Drugs (Medical Benefit)
+          - Primary Care
+          - Specialist Care
+          - Inpatient & Surgical Professional
+          - Outpatient Behavioral Health
+          - Urgent Care & Telehealth
+          - Skilled Nursing Facility
+          - Home Health & DME
+    - name: service_category_rollup
+      description: Rollup of the service category; top level of the Service Category hierarchy.
+      data_type: STRING
+      meta:
+        label: Service Category Rollup
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: Inpatient
+          meaning: Facility inpatient stays
+        - value: Outpatient
+          meaning: Facility outpatient services
+        - value: Professional
+          meaning: Physician and clinician services
+        - value: Post-Acute
+          meaning: SNF, home health and DME
+        hierarchy:
+          name: Service Category
+          level: Service Category Rollup
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Inpatient
+          - Outpatient
+          - Professional
+          - Post-Acute
+    - name: care_setting
+      description: Setting where care was delivered.
+      data_type: STRING
+      meta:
+        label: Care Setting
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        example_values:
+        - Inpatient Facility
+        - Outpatient Facility
+        - Office
+        - Facility-Based Professional
+        - Home
+        values_complete: false
+      data_tests:
+      - not_null
+    - name: claim_type
+      description: Institutional (facility, UB-04) or Professional (CMS-1500).
+      data_type: STRING
+      meta:
+        label: Claim Type
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: Institutional
+          meaning: Facility claim
+        - value: Professional
+          meaning: Professional claim
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Institutional
+          - Professional
+    - name: is_behavioral_health
+      description: True for inpatient and outpatient behavioral health categories.
+      data_type: BOOLEAN
+      meta:
+        label: Is Behavioral Health
+        logical_type: boolean
+        semantic_role: flag
+        classification:
+          pii: none
+          sensitivity: internal
+        glossary_terms:
+        - Behavioral Health
+      data_tests:
+      - not_null
+    - name: is_specialty_drug
+      description: True for specialty drugs billed on the medical benefit (J-codes).
+      data_type: BOOLEAN
+      meta:
+        label: Is Specialty Drug
+        logical_type: boolean
+        semantic_role: flag
+        classification:
+          pii: none
+          sensitivity: internal
+        glossary_terms:
+        - Specialty Drug
+      data_tests:
+      - not_null
+  - name: dim_diagnosis
+    description: ICD-10-CM diagnosis codes with description, clinical category, chapter letter and a chronic-category
+      flag. Claim headers join on primary_diagnosis_id and claim lines on diagnosis_id.
+    meta:
+      label: Diagnosis
+      role: dimension
+      scd_type: 1
+      grain: one row per ICD-10-CM code
+      business_purpose: Clinical drill of cost and utilization (e.g. ER visits by diagnosis category).
+      synonyms:
+      - diagnosis
+      - ICD-10
+      - condition
+      natural_key:
+      - diagnosis_id
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.dim_diagnosis (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      tags:
+      - dimension
+      derived_columns:
+      - name: diagnosis_label
+        expression: CONCAT(dim_diagnosis.icd10_code, ' - ', dim_diagnosis.diagnosis_description)
+        description: Code and description, e.g. 'J18.9 - Pneumonia, unspecified organism'; name of the
+          Diagnosis level.
+      - name: chronic_flag
+        expression: CASE WHEN dim_diagnosis.is_chronic_category THEN 'Chronic category' ELSE 'Non-chronic
+          category' END
+        description: 'Readable chronic flag: ''Chronic category'' or ''Non-chronic category''.'
+    columns:
+    - name: diagnosis_id
+      description: Surrogate key; key of the Diagnosis level.
+      data_type: BIGINT
+      meta:
+        label: Diagnosis ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Diagnosis
+          level: Diagnosis
+      data_tests:
+      - not_null
+      - unique
+    - name: icd10_code
+      description: ICD-10-CM code, e.g. 'J18.9'.
+      data_type: STRING
+      meta:
+        label: ICD-10 Code
+        logical_type: identifier
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: diagnosis_description
+      description: Clinical description of the diagnosis or procedure code.
+      data_type: STRING
+      meta:
+        label: Diagnosis Description
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: diagnosis_category
+      description: Clinical grouping of the code; top level of the Diagnosis hierarchy.
+      data_type: STRING
+      meta:
+        label: Diagnosis Category
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Diagnosis
+          level: Diagnosis Category
+        example_values:
+        - Cardiovascular
+        - Neurological
+        - Substance Use
+        - Eye
+        - Newborn
+        values_complete: false
+      data_tests:
+      - not_null
+    - name: icd10_chapter_letter
+      description: First letter of the ICD-10 code (chapter). Not used by the model.
+      data_type: STRING
+      meta:
+        label: ICD-10 Chapter Letter
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: is_chronic_category
+      description: True when the diagnosis category is a chronic condition group.
+      data_type: BOOLEAN
+      meta:
+        label: Is Chronic Category
+        logical_type: boolean
+        semantic_role: flag
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+  - name: dim_procedure
+    description: 'Procedure codes: CPT, HCPCS (including specialty-drug J-codes), UB-04 revenue codes
+      and MS-DRGs, with description and category. Claim lines join on procedure_id; claim headers join
+      their MS-DRG on drg_procedure_id. The model builds its DRG dimension from the MS-DRG rows of this
+      table (query dataset dim_drg).'
+    meta:
+      label: Procedure
+      role: dimension
+      scd_type: 1
+      grain: one row per procedure or DRG code
+      business_purpose: Line-level procedure drill (e.g. J-code unit cost) and DRG-level inpatient analysis.
+      synonyms:
+      - procedure
+      - CPT
+      - HCPCS
+      - DRG
+      - revenue code
+      natural_key:
+      - procedure_id
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.dim_procedure (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      tags:
+      - dimension
+      derived_columns:
+      - name: procedure_label
+        expression: CONCAT(dim_procedure.procedure_code, ' - ', dim_procedure.procedure_description)
+        description: Code and description, e.g. 'J9271 - Injection, pembrolizumab, 1 mg'; name of the
+          Procedure level.
+    columns:
+    - name: procedure_id
+      description: Surrogate key of the code; key of the Procedure level and (for MS-DRG rows) of the
+        DRG level.
+      data_type: BIGINT
+      meta:
+        label: Procedure ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Procedure
+          level: Procedure
+      data_tests:
+      - not_null
+      - unique
+    - name: procedure_code
+      description: 'The code itself: CPT, HCPCS (e.g. ''J9271''), revenue code (e.g. ''0120'') or MS-DRG
+        (e.g. ''470'').'
+      data_type: STRING
+      meta:
+        label: Procedure Code
+        logical_type: identifier
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        glossary_terms:
+        - DRG
+      data_tests:
+      - not_null
+    - name: code_type
+      description: Coding system of the code; top level of the Procedure hierarchy. Filter code_type =
+        'MS-DRG' for DRGs.
+      data_type: STRING
+      meta:
+        label: Code Type
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: CPT
+          meaning: Current Procedural Terminology
+        - value: HCPCS
+          meaning: HCPCS Level II, incl. J-code drugs
+        - value: Revenue Code
+          meaning: UB-04 revenue code
+        - value: MS-DRG
+          meaning: Medicare Severity DRG (inpatient)
+        hierarchy:
+          name: Procedure
+          level: Code Type
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - CPT
+          - HCPCS
+          - Revenue Code
+          - MS-DRG
+    - name: procedure_description
+      description: Clinical description of the diagnosis or procedure code.
+      data_type: STRING
+      meta:
+        label: Procedure Description
+        logical_type: text
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: procedure_category
+      description: Category within the code type, e.g. 'Specialty Drug', 'Room & Board'; for MS-DRG rows
+        the DRG type (Medical / Surgical / Behavioral / Maternity-Newborn DRG). The model keys it on (code_type,
+        procedure_category).
+      data_type: STRING
+      meta:
+        label: Procedure Category
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        hierarchy:
+          name: Procedure
+          level: Procedure Category
+        example_values:
+        - Room & Board
+        - Ancillary
+        - Surgical
+        - Therapy
+        - Emergency
+        - Medical DRG
+        values_complete: false
+      data_tests:
+      - not_null
+  - name: fact_member_month
+    description: 'Eligibility fact: one row for each month a member is enrolled, with the member''s market,
+      plan and line of business, risk score, earned premium (fully insured) and ASO admin fee. SUM(member_month_count)
+      is the denominator of every PMPM and per-1,000 rate.'
+    meta:
+      label: Member Months (Eligibility)
+      role: fact
+      fact_type: periodic_snapshot
+      grain: one row per member per enrolled month
+      business_purpose: Exposure (member months), premium for MLR, and risk mix.
+      synonyms:
+      - eligibility
+      - enrollment
+      - membership
+      - member months
+      natural_key:
+      - member_month_id
+      time_column: month_key
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.fact_member_month (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      example_questions:
+      - How many member months did Medicare Advantage have in 2025?
+      tags:
+      - fact
+      - phi-like
+    columns:
+    - name: member_month_id
+      description: Surrogate key of the member-month row.
+      data_type: BIGINT
+      meta:
+        label: Member Month ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - unique
+    - name: month_key
+      description: First day of the enrolled month (YYYYMMDD); joins to dim_date.date_key (YYYYMMDD integer)
+        at the Day level.
+      data_type: BIGINT
+      meta:
+        label: Month Key
+        logical_type: date
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_date')
+          field: date_key
+    - name: member_id
+      description: Enrolled member; joins to dim_member.member_id.
+      data_type: BIGINT
+      meta:
+        label: Member ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_member')
+          field: member_id
+    - name: geo_id
+      description: Member market in that month; joins to dim_geography.geo_id.
+      data_type: BIGINT
+      meta:
+        label: Geo ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_geography')
+          field: geo_id
+    - name: lob_id
+      description: Line of business in that month; joins to dim_line_of_business.lob_id. The model reaches
+        LOB through plan_id instead.
+      data_type: BIGINT
+      meta:
+        label: LOB ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_line_of_business')
+          field: lob_id
+    - name: plan_id
+      description: Plan in that month; joins to dim_plan.plan_id (the model's LOB join).
+      data_type: BIGINT
+      meta:
+        label: Plan ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_plan')
+          field: plan_id
+    - name: member_month_count
+      description: 'Member months in the row (normally 1). Additive: SUM = Member Months, the PMPM / per-1,000
+        denominator.'
+      data_type: BIGINT
+      meta:
+        label: Member Month Count
+        logical_type: count
+        semantic_role: measure
+        unit: member months
+        format: '#,##0'
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: internal
+        glossary_terms:
+        - Member Months
+      data_tests:
+      - not_null
+    - name: risk_score
+      description: Member's prospective risk score for the month (1.0 = average). Average it over member
+        months (Average Risk Score); never sum.
+      data_type: DOUBLE
+      meta:
+        label: Risk Score
+        logical_type: ratio
+        semantic_role: measure
+        unit: score
+        format: '0.000'
+        aggregation: avg
+        additivity: non_additive
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: premium_amount
+      description: Earned premium for the month, in USD; 0 for self-funded (ASO) members. Denominator
+        of MLR.
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Premium Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: confidential
+        glossary_terms:
+        - Medical Loss Ratio
+      data_tests:
+      - not_null
+    - name: admin_fee_amount
+      description: ASO administrative fee for the month, in USD (self-funded members only).
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Admin Fee Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: confidential
+        glossary_terms:
+        - ASO
+      data_tests:
+      - not_null
+  - name: fact_claim_header
+    description: 'Claim header fact: one row per adjudicated (paid or denied) medical claim through the
+      paid-through date, with member, billing provider, market, plan, service category, diagnosis, DRG,
+      service / received / adjudicated dates, utilization counters and billed, allowed, paid and member
+      cost-share amounts. It is also the source of the model''s Claim dimension. Covers services from
+      2024-01 to 2026-09.'
+    meta:
+      label: Claim Header
+      role: fact
+      fact_type: transaction
+      grain: one row per adjudicated claim
+      business_purpose: Source of cost (allowed, paid), utilization (admissions, ER visits, paid claims)
+        and claim status for PMPM, per-1,000, MLR, unit cost and denial analysis.
+      synonyms:
+      - claims
+      - medical claims
+      - claim header
+      natural_key:
+      - claim_id
+      time_column: service_from_date_key
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.fact_claim_header (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      - September 2026 (and to a lesser extent August 2026) is under-reported because of claims lag.
+      example_questions:
+      - What is Allowed PMPM by line of business and year?
+      - Which health systems charge most per DRG 470 admission?
+      tags:
+      - fact
+      - phi-like
+      derived_columns:
+      - name: is_paid
+        expression: CASE WHEN fact_claim_header.claim_status = 'Paid' THEN 1 ELSE 0 END
+        description: 1 when claim_status = 'Paid', else 0; SUM = Paid Claim Count.
+      - name: is_denied
+        expression: CASE WHEN fact_claim_header.claim_status = 'Denied' THEN 1 ELSE 0 END
+        description: 1 when claim_status = 'Denied', else 0; SUM = Denied Claim Count.
+      - name: inpatient_days
+        expression: CASE WHEN fact_claim_header.admission_count = 1 THEN fact_claim_header.length_of_stay
+          ELSE 0 END
+        description: Length of stay for paid admissions only (0 otherwise).
+      - name: inpatient_allowed_amount
+        expression: CASE WHEN fact_claim_header.admission_count = 1 THEN fact_claim_header.allowed_amount
+          ELSE 0 END
+        description: Allowed amount of paid admissions only (0 otherwise); numerator of Allowed per Admission.
+      - name: insured_paid_amount
+        expression: CASE WHEN fact_claim_header.lob_id <> 2 THEN fact_claim_header.paid_amount ELSE 0
+          END
+        description: Paid amount for fully insured lines only (lob_id <> 2 excludes self-funded ASO);
+          numerator of MLR.
+      - name: payment_lag_days
+        expression: DATEDIFF(TO_DATE(CAST(fact_claim_header.adjudicated_date_key AS STRING), 'yyyyMMdd'),
+          TO_DATE(CAST(fact_claim_header.service_thru_date_key AS STRING), 'yyyyMMdd'))
+        description: Days from the service-through date to adjudication. Average it (Average Payment Lag
+          Days); never sum.
+    columns:
+    - name: claim_id
+      description: Surrogate key of the claim; key of the Claim level (the Claim dimension is built from
+        this fact). fact_claim_line.claim_id joins to it.
+      data_type: BIGINT
+      meta:
+        label: Claim ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+        hierarchy:
+          name: Claim
+          level: Claim
+      data_tests:
+      - not_null
+      - unique
+    - name: claim_number
+      description: Claim number shown to users, e.g. 'C2025000000024'; name of the Claim level. Identifies
+        an individual's claim.
+      data_type: STRING
+      meta:
+        label: Claim Number
+        logical_type: identifier
+        semantic_role: attribute
+        classification:
+          pii: direct
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: member_id
+      description: Member who received the service; joins to dim_member.member_id.
+      data_type: BIGINT
+      meta:
+        label: Member ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_member')
+          field: member_id
+    - name: billing_provider_id
+      description: Billing provider; joins to dim_provider.provider_id (the model's Provider join for
+        headers).
+      data_type: BIGINT
+      meta:
+        label: Billing Provider ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_provider')
+          field: provider_id
+    - name: geo_id
+      description: Member market; joins to dim_geography.geo_id.
+      data_type: BIGINT
+      meta:
+        label: Geo ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_geography')
+          field: geo_id
+    - name: lob_id
+      description: Line of business; joins to dim_line_of_business.lob_id. Used by insured_paid_amount
+        (lob_id <> 2); the model's LOB slicing goes through plan_id.
+      data_type: BIGINT
+      meta:
+        label: LOB ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_line_of_business')
+          field: lob_id
+    - name: plan_id
+      description: Benefit plan; joins to dim_plan.plan_id.
+      data_type: BIGINT
+      meta:
+        label: Plan ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_plan')
+          field: plan_id
+    - name: service_category_id
+      description: Service category of the claim; joins to dim_service_category.service_category_id.
+      data_type: BIGINT
+      meta:
+        label: Service Category ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_service_category')
+          field: service_category_id
+    - name: claim_type
+      description: Institutional or Professional claim (same values as dim_service_category.claim_type).
+        Not used by the model.
+      data_type: STRING
+      meta:
+        label: Claim Type
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: Institutional
+          meaning: Facility claim
+        - value: Professional
+          meaning: Professional claim
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Institutional
+          - Professional
+    - name: claim_form
+      description: 'Billing form of the claim: UB-04 (institutional) or CMS-1500 (professional).'
+      data_type: STRING
+      meta:
+        label: Claim Form
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: UB-04
+          meaning: Institutional form
+        - value: CMS-1500
+          meaning: Professional form
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - UB-04
+          - CMS-1500
+    - name: place_of_service
+      description: CMS place-of-service code and name, e.g. '11 - Office'.
+      data_type: STRING
+      meta:
+        label: Place of Service
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        example_values:
+        - 11 - Office
+        - 20 - Urgent Care Facility
+        - 22 - On Campus Outpatient Hospital
+        - 81 - Independent Laboratory
+        - 12 - Home
+        values_complete: false
+    - name: service_from_date_key
+      description: First date of service; joins to dim_date.date_key (YYYYMMDD integer). The model's primary
+        (incurred) date for claims.
+      data_type: BIGINT
+      meta:
+        label: Service From Date Key
+        logical_type: date
+        semantic_role: foreign_key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_date')
+          field: date_key
+    - name: service_thru_date_key
+      description: Last date of service; joins to dim_date.date_key (YYYYMMDD integer). Used by payment_lag_days;
+        not role-played.
+      data_type: BIGINT
+      meta:
+        label: Service Through Date Key
+        logical_type: date
+        semantic_role: foreign_key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_date')
+          field: date_key
+    - name: incurred_month_key
+      description: First day of the incurred month; joins to dim_date.date_key (YYYYMMDD integer). Equals
+        the month of service_from_date_key, so the model does not use it.
+      data_type: BIGINT
+      meta:
+        label: Incurred Month Key
+        logical_type: date
+        semantic_role: foreign_key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_date')
+          field: date_key
+    - name: received_date_key
+      description: Date the claim was received; joins to dim_date.date_key (YYYYMMDD integer). Not modeled.
+      data_type: BIGINT
+      meta:
+        label: Received Date Key
+        logical_type: date
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_date')
+          field: date_key
+    - name: adjudicated_date_key
+      description: Date the claim was adjudicated (paid or denied); joins to dim_date.date_key (YYYYMMDD
+        integer). Role-played in the model as the 'Adjudicated' date for payment-lag and completion analysis.
+      data_type: BIGINT
+      meta:
+        label: Adjudicated Date Key
+        logical_type: date
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_date')
+          field: date_key
+    - name: primary_diagnosis_id
+      description: Primary diagnosis; joins to dim_diagnosis.diagnosis_id.
+      data_type: BIGINT
+      meta:
+        label: Primary Diagnosis ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_diagnosis')
+          field: diagnosis_id
+    - name: drg_procedure_id
+      description: MS-DRG of an inpatient claim; joins to dim_procedure.procedure_id (MS-DRG rows; the
+        model's DRG dimension). NULL for non-inpatient claims.
+      data_type: BIGINT
+      meta:
+        label: DRG Procedure ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: restricted
+        glossary_terms:
+        - DRG
+        null_meaning: Not an inpatient (DRG-paid) claim.
+      data_tests:
+      - relationships:
+          to: source('medclaims_insight', 'dim_procedure')
+          field: procedure_id
+    - name: length_of_stay
+      description: Inpatient days of the stay (0 for non-inpatient). Sum only through inpatient_days (paid
+        admissions) and divide by admissions for ALOS.
+      data_type: BIGINT
+      meta:
+        label: Length of Stay
+        logical_type: duration
+        semantic_role: measure
+        unit: days
+        format: '#,##0'
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: admission_count
+      description: 1 for a paid inpatient admission, else 0. SUM = Admissions.
+      data_type: BIGINT
+      meta:
+        label: Admission Count
+        logical_type: count
+        semantic_role: measure
+        unit: admissions
+        format: '#,##0'
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+        glossary_terms:
+        - Admits per 1,000
+      data_tests:
+      - not_null
+    - name: er_visit_count
+      description: 1 for a paid emergency-room visit, else 0. SUM = ER Visits.
+      data_type: BIGINT
+      meta:
+        label: ER Visit Count
+        logical_type: count
+        semantic_role: measure
+        unit: visits
+        format: '#,##0'
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: claim_status
+      description: Adjudication outcome of the claim.
+      data_type: STRING
+      meta:
+        label: Claim Status
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: Paid
+          meaning: Claim paid
+        - value: Denied
+          meaning: Claim denied
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Paid
+          - Denied
+    - name: denial_reason
+      description: Reason the claim was denied; NULL for paid claims.
+      data_type: STRING
+      meta:
+        label: Denial Reason
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        null_meaning: Claim was paid.
+        example_values:
+        - Missing/invalid information
+        - Member not eligible on date of service
+        - Non-covered service
+        - Duplicate claim
+        values_complete: false
+    - name: network_status
+      description: Whether the claim was in network.
+      data_type: STRING
+      meta:
+        label: Claim Network Status
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: In-Network
+          meaning: Contracted provider
+        - value: Out-of-Network
+          meaning: Not contracted
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - In-Network
+          - Out-of-Network
+    - name: line_count
+      description: Number of service lines on the claim. Not used by the model (Claim Line Count counts
+        fact_claim_line rows).
+      data_type: BIGINT
+      meta:
+        label: Line Count
+        logical_type: count
+        semantic_role: measure
+        unit: lines
+        format: '#,##0'
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: billed_amount
+      description: Provider billed charges, in USD.
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Billed Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: allowed_amount
+      description: Contracted allowed amount, in USD (incurred basis); numerator of Allowed PMPM.
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Allowed Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+        glossary_terms:
+        - PMPM
+      data_tests:
+      - not_null
+    - name: paid_amount
+      description: Plan paid amount (allowed minus member cost share), in USD; 0 for denied claims.
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Paid Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+        glossary_terms:
+        - PMPM
+        - Medical Loss Ratio
+      data_tests:
+      - not_null
+    - name: member_cost_share
+      description: Deductible + copay + coinsurance paid by the member, in USD.
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Member Cost Share
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+  - name: fact_claim_line
+    description: 'Claim line fact: one row per service line of a claim, with the rendering provider, line
+      service date, service category, diagnosis, procedure code, units and line-level billed, allowed,
+      deductible, copay, coinsurance and paid amounts. The model reads it through a query dataset that
+      adds the header''s geo_id, plan_id and drg_procedure_id, so line measures slice by state, LOB and
+      DRG.'
+    meta:
+      label: Claim Line
+      role: fact
+      fact_type: transaction
+      grain: one row per claim service line
+      business_purpose: Procedure-level cost and unit cost (e.g. specialty-drug J-codes), and member cost-share
+        detail.
+      synonyms:
+      - claim lines
+      - service lines
+      - line items
+      natural_key:
+      - claim_line_id
+      time_column: service_date_key
+      refresh_cadence: static synthetic demo data, services 2024-01 to 2026-09
+      lineage:
+        source_file: Databricks se_library.medclaims_insight.fact_claim_line (no CSV in this bundle)
+        generator: not in this bundle (the original demo-data bundle is referenced by the SML README but
+          is not in the repo)
+        method: Synthetic health-plan claims and eligibility data from a demo-data bundle generator (fictional
+          members, providers and health systems; no real PHI). Column meanings come from the SML datasets,
+          dimensions and metrics and the model README.
+      known_limitations:
+      - No declared primary key in the source; uniqueness of the natural key has not been verified.
+      - 'Row count unknown: no data or profile was available to this backfill.'
+      - The DDL lists only the columns the model's query dataset selects; the physical table may carry
+        more.
+      tags:
+      - fact
+      - phi-like
+    columns:
+    - name: claim_line_id
+      description: Surrogate key of the line; key of the Claim Line level. COUNT = Claim Line Count.
+      data_type: BIGINT
+      meta:
+        label: Claim Line ID
+        logical_type: identifier
+        semantic_role: key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+        hierarchy:
+          name: Claim
+          level: Claim Line
+      data_tests:
+      - not_null
+      - unique
+    - name: claim_id
+      description: 'Claim the line belongs to; joins to fact_claim_header.claim_id. Line rows have no
+        geo, plan or DRG key: take those from the header.'
+      data_type: BIGINT
+      meta:
+        label: Claim ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'fact_claim_header')
+          field: claim_id
+    - name: line_number
+      description: Position of the line within its claim (the degenerate Claim Line dimension).
+      data_type: BIGINT
+      meta:
+        label: Line Number
+        logical_type: integer
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+    - name: member_id
+      description: Member; joins to dim_member.member_id.
+      data_type: BIGINT
+      meta:
+        label: Member ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_member')
+          field: member_id
+    - name: rendering_provider_id
+      description: Provider who rendered the service; joins to dim_provider.provider_id (the model's Provider
+        join for lines).
+      data_type: BIGINT
+      meta:
+        label: Rendering Provider ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_provider')
+          field: provider_id
+    - name: service_date_key
+      description: Date of service of the line; joins to dim_date.date_key (YYYYMMDD integer).
+      data_type: BIGINT
+      meta:
+        label: Service Date Key
+        logical_type: date
+        semantic_role: foreign_key
+        classification:
+          pii: indirect
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_date')
+          field: date_key
+    - name: service_category_id
+      description: Service category of the line; joins to dim_service_category.service_category_id.
+      data_type: BIGINT
+      meta:
+        label: Service Category ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: internal
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_service_category')
+          field: service_category_id
+    - name: diagnosis_id
+      description: Diagnosis on the line; joins to dim_diagnosis.diagnosis_id.
+      data_type: BIGINT
+      meta:
+        label: Diagnosis ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_diagnosis')
+          field: diagnosis_id
+    - name: procedure_id
+      description: Procedure, drug or revenue code billed; joins to dim_procedure.procedure_id.
+      data_type: BIGINT
+      meta:
+        label: Procedure ID
+        logical_type: foreign_key
+        semantic_role: foreign_key
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+      - relationships:
+          to: source('medclaims_insight', 'dim_procedure')
+          field: procedure_id
+    - name: units
+      description: Units billed on the line (e.g. days, drug units); SUM = Service Units, denominator
+        of Line Allowed per Unit.
+      data_type: BIGINT
+      meta:
+        label: Units
+        logical_type: count
+        semantic_role: measure
+        unit: units
+        format: '#,##0'
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: billed_amount
+      description: Billed charges on the line, in USD.
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Line Billed Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: allowed_amount
+      description: 'Allowed amount on the line, in USD. Do not add to header allowed_amount: lines detail
+        the same dollars.'
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Line Allowed Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: deductible_amount
+      description: Member deductible on the line, in USD.
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Deductible Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: copay_amount
+      description: Member copay on the line, in USD.
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Copay Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: coinsurance_amount
+      description: Member coinsurance on the line, in USD.
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Coinsurance Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: paid_amount
+      description: Plan paid amount on the line, in USD.
+      data_type: DECIMAL(18,2)
+      meta:
+        label: Line Paid Amount
+        logical_type: currency
+        semantic_role: measure
+        unit: USD
+        format: $#,##0.00
+        aggregation: sum
+        additivity: additive
+        classification:
+          pii: none
+          sensitivity: restricted
+      data_tests:
+      - not_null
+    - name: line_status
+      description: Adjudication outcome of the line.
+      data_type: STRING
+      meta:
+        label: Line Status
+        logical_type: category
+        semantic_role: attribute
+        classification:
+          pii: none
+          sensitivity: internal
+        allowed_values:
+        - value: Paid
+          meaning: Line paid
+        - value: Denied
+          meaning: Line denied
+      data_tests:
+      - not_null
+      - accepted_values:
+          values:
+          - Paid
+          - Denied
